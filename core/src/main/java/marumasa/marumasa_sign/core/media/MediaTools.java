@@ -64,8 +64,10 @@ public final class MediaTools {
                 "-f", "image2pipe", "-c:v", "png", "pipe:1"
         )));
         // ほかの再生と同じく通信の行き先を確かめる (ファイルの中から URL を読むこともある)
-        if (remote && !UrlPolicy.isAllowed(source)) {
-            throw new IOException("Blocked URL: " + source);
+        if (remote) {
+            if (!UrlPolicy.isAllowed(source)) throw new IOException("Blocked URL: " + source);
+            // 再生リストなら、中の URL も ffmpeg の前に確かめる (MediaPlayer と同じ理由)
+            PlaylistGuard.check(source);
         }
         FilteringProxy.apply(builder, source);
         // 1 枚取り出すだけなので、1 分で終わらなければ止める

@@ -168,6 +168,8 @@ public final class MediaPlayer {
         boolean ready = false;
         try {
             if (!UrlPolicy.isAllowed(url)) throw new IOException("Blocked URL: " + url);
+            // 再生リストなら、中の URL (tcp:// など FilteringProxy を通らないものがないか) を ffprobe の前に確かめる
+            PlaylistGuard.check(url);
             final MediaInfo info = MediaInfo.probe(url, this);
             if (stopped) return;
 
@@ -249,6 +251,9 @@ public final class MediaPlayer {
     }
 
     private void play(MediaInfo info, double frameRate) throws IOException {
+        // ライブ配信は、途切れるたびにここへ戻って再生リストをもう一度取りに行く (playLive)。そのたびに、
+        // 最初の確認のあとで再生リストの中身が書き換えられていないかも確かめ直す
+        PlaylistGuard.check(url);
         final List<String> command = new ArrayList<String>();
         command.add(Ffmpeg.requireFfmpeg().getPath());
         add(command, "-hide_banner", "-loglevel", "error", "-nostdin");

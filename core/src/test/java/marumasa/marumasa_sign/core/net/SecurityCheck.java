@@ -64,6 +64,7 @@ public final class SecurityCheck {
             checkLogText();
             checkModelResources(directory);
             checkPlaylists();
+            checkPlaylistUrls(port);
             checkDownloads(port);
             checkPublicRedirect(port);
             checkProxy(port);
@@ -186,6 +187,83 @@ public final class SecurityCheck {
         check("binary data is not a playlist", !Ffmpeg.isPlaylist(new byte[]{0, 0, 0, 12, 'j', 'P', ' ', ' ', '#', 'E', 'X', 'T', 'M', '3', 'U'}));
     }
 
+    /**
+     * FFmpeg に渡すプロトコルの許可リストには tcp が残っている (http・https の内部でも使われているため、外すと
+     * http・https の再生そのものができなくなる。checkFfmpeg の「FFmpeg plays http through the proxy」などを参照)。
+     * そのため、再生リストの中に書かれた tcp:// のような明示的なスキームの URL は、FFmpeg に渡す前に
+     * MediaPlayer が自分で拒むことを確かめる (PlaylistGuard)。再生リストの URL 自体は許すために、確認のための
+     * 設定 (marumasign.allowLocalUrls) を使うが、中の tcp:// はその設定でも拒まれる。
+     */
+    private static void checkPlaylistUrls(int port) throws Exception {
+        System.setProperty("marumasign.allowLocalUrls", "true");
+        try {
+            final java.net.ServerSocket target = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
+            try {
+                files.put("/direct.m3u8", ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n"
+                        + "tcp://127.0.0.1:" + target.getLocalPort() + "\n#EXT-X-ENDLIST\n").getBytes(StandardCharsets.UTF_8));
+                check("a tcp:// segment in a playlist is refused",
+                        playlistRefused("http://127.0.0.1:" + port + "/direct.m3u8", target));
+            } finally {
+                target.close();
+            }
+
+            final java.net.ServerSocket nestedTarget = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
+            try {
+                files.put("/master.m3u8", "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nvariant.m3u8\n"
+                        .getBytes(StandardCharsets.UTF_8));
+                files.put("/variant.m3u8", ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n"
+                        + "tcp://127.0.0.1:" + nestedTarget.getLocalPort() + "\n#EXT-X-ENDLIST\n").getBytes(StandardCharsets.UTF_8));
+                check("a tcp:// segment in a nested (master -> variant) playlist is refused",
+                        playlistRefused("http://127.0.0.1:" + port + "/master.m3u8", nestedTarget));
+            } finally {
+                nestedTarget.close();
+            }
+        } finally {
+            System.clearProperty("marumasign.allowLocalUrls");
+        }
+    }
+
+    // player を動かし、MediaPlayer.Listener.onFailed が呼ばれるまで待つ。呼ばれれば true
+    private static boolean playlistFailed(String url) throws Exception {
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final boolean[] failed = {false};
+        final marumasa.marumasa_sign.core.media.MediaPlayer player = new marumasa.marumasa_sign.core.media.MediaPlayer(
+                url, new marumasa.marumasa_sign.core.media.MediaPlayer.Listener() {
+            @Override
+            public void onReady(int width, int height) {
+                // ffprobe・ffmpeg がなければここまで来ないが、PlaylistGuard は通ったということなので成功とする
+                done.countDown();
+            }
+
+            @Override
+            public void onFailed(String reason) {
+                failed[0] = true;
+                done.countDown();
+            }
+        });
+        try {
+            player.start();
+            done.await(15, TimeUnit.SECONDS);
+            return failed[0];
+        } finally {
+            player.stop();
+        }
+    }
+
+    // url の再生リストが拒まれ (onFailed が呼ばれ)、かつ target に 1 度もつながれていなければ true
+    private static boolean playlistRefused(String url, java.net.ServerSocket target) throws Exception {
+        target.setSoTimeout(2000);
+        final boolean failed = playlistFailed(url);
+        boolean reachedTarget;
+        try {
+            target.accept().close();
+            reachedTarget = true;
+        } catch (IOException e) {
+            reachedTarget = false;
+        }
+        return failed && !reachedTarget;
+    }
+
     private static boolean same(SignSpec spec, float... values) {
         if (spec == null) return false;
         final float[] actual = {spec.x, spec.y, spec.z, spec.scaleX, spec.scaleY, spec.roll, spec.yaw, spec.pitch};
@@ -290,8 +368,11 @@ public final class SecurityCheck {
 
         // 再生リストの中の、分割されたファイルの URL も確かめる
         final File playlist = new File(directory, "list.m3u8");
-        Files.write(playlist.toPath(), ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n"
-                + "http://127.0.0.1:" + port + "/seg.ts\n#EXT-X-ENDLIST\n").getBytes(StandardCharsets.UTF_8));
+        final byte[] playlistBytes = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n"
+                + "http://127.0.0.1:" + port + "/seg.ts\n#EXT-X-ENDLIST\n").getBytes(StandardCharsets.UTF_8);
+        Files.write(playlist.toPath(), playlistBytes);
+        // PlaylistGuard がこれを取ってきて確かめられるように、同じ内容を HTTP でも置く
+        files.put("/list.m3u8", playlistBytes);
         hits.set(0);
         play(playlist.getPath(), false);
         final boolean reachable = hits.get() > 0;
@@ -320,6 +401,10 @@ public final class SecurityCheck {
             check("FFmpeg plays https through the proxy", play("https://127.0.0.1:" + securePort + "/v.mp4", true) == 0 && hits.get() > 0);
             hits.set(0);
             check("FFmpeg plays a playlist through the proxy", play(playlist.getPath(), true) == 0 && hits.get() > 0);
+            // 再生リストが http だけの URL しか持たなければ、PlaylistGuard がその再生リストの再生を妨げない
+            // (MediaPlayer を通した、実際の再生と同じ経路での確認)
+            check("MediaPlayer plays an allowed playlist (PlaylistGuard does not block it)",
+                    !playlistFailed("http://127.0.0.1:" + port + "/list.m3u8"));
             check("stopping a player also stops its ffprobe", stoppedProbeEnds());
         } finally {
             System.clearProperty("marumasign.allowLocalUrls");
@@ -327,32 +412,56 @@ public final class SecurityCheck {
     }
 
     // 少しずつしか送らないサーバーを ffprobe が調べている間に再生を止めたら、ffprobe も終わる (つながりが切れる) こと。
-    // 終わらないと、看板が見えたり見えなくなったりするたびに ffprobe が増え、同時に再生する数の上限を超えて残り続ける
+    // 終わらないと、看板が見えたり見えなくなったりするたびに ffprobe が増え、同時に再生する数の上限を超えて残り続ける。
+    // MediaPlayer は、ffprobe を動かす前に PlaylistGuard でも同じ URL に 1 度つなぐので (再生リストかどうかを
+    // 確かめるため)、このサーバーは複数の接続を受け付けられるようにし、まとまった量を先に送って PlaylistGuard の
+    // 確認をすぐに終わらせる (再生リストではないと分かるので、それ以上は読まれない)。2 本目の接続が ffprobe 本体で、
+    // そちらだけをこの確認の対象にする
     private static boolean stoppedProbeEnds() throws Exception {
-        final java.net.ServerSocket server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.net.ServerSocket server = new java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
         final java.util.concurrent.CountDownLatch connected = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch closed = new java.util.concurrent.CountDownLatch(1);
-        final Thread thread = new Thread(new Runnable() {
+        final java.util.concurrent.atomic.AtomicInteger connections = new java.util.concurrent.atomic.AtomicInteger();
+        final Thread acceptor = new Thread(new Runnable() {
             @Override
             public void run() {
-                try {
-                    final Socket socket = server.accept();
-                    connected.countDown();
-                    final OutputStream output = socket.getOutputStream();
-                    output.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-                    while (true) {
-                        Thread.sleep(300);
-                        output.write(0);
-                        output.flush();
+                while (!server.isClosed()) {
+                    final Socket socket;
+                    try {
+                        socket = server.accept();
+                    } catch (IOException e) {
+                        return;
                     }
-                } catch (Exception e) {
-                    // 読む側が切った
-                    closed.countDown();
+                    final int index = connections.incrementAndGet();
+                    final Thread handler = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                final OutputStream output = socket.getOutputStream();
+                                output.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                                // PlaylistGuard (1 本目の接続) がすぐに「再生リストではない」と分かって読むのを
+                                // やめられるよう、まとまった量 (512 バイト以上) を一度に送る
+                                output.write(new byte[1024]);
+                                output.flush();
+                                if (index == 2) connected.countDown();
+                                while (true) {
+                                    Thread.sleep(300);
+                                    output.write(0);
+                                    output.flush();
+                                }
+                            } catch (Exception e) {
+                                // 読む側が切った
+                                if (index == 2) closed.countDown();
+                            }
+                        }
+                    });
+                    handler.setDaemon(true);
+                    handler.start();
                 }
             }
         });
-        thread.setDaemon(true);
-        thread.start();
+        acceptor.setDaemon(true);
+        acceptor.start();
         final marumasa.marumasa_sign.core.media.MediaPlayer player = new marumasa.marumasa_sign.core.media.MediaPlayer(
                 "http://127.0.0.1:" + server.getLocalPort() + "/slow.mp4", new marumasa.marumasa_sign.core.media.MediaPlayer.Listener() {
             @Override
