@@ -48,6 +48,12 @@ public final class MediaPlayer {
     // ライブ配信で、この時間 (ミリ秒) 映像も音声も届かなければ、止まったものとしてつなぎ直す。
     // FFmpeg は、配信が最初からやり直された HLS などを、終了せずにいつまでも待つことがある
     private static final long STALL_MILLIS = 15000;
+    // ライブ配信の再生リストを、再生を止めずに並行してもう一度取り直し、確かめ直すまでの間隔 (ミリ秒)。
+    // 確かめている間も再生はそのまま続け、通っている間は見ている人に分かることは何も起きない。
+    // 落ちたとき (例えば tcp:// などへ書き換えられていたとき) だけ、そのときの FFmpeg を止めてつなぎ直させる
+    // (つなぎ直すと play の最初で PlaylistGuard.check がもう一度動く)。見えてしまう途切れの長さは、この間隔で決まる。
+    // 確認のため、システムのプロパティ marumasign.media.playlistRevalidateMillis で変えられる (既定はこの値)
+    private static final long PLAYLIST_REVALIDATE_MILLIS = 60000;
 
     // 映像の長辺の上限 (ピクセル)。これより大きい映像は縮小して受け取る
     private static final int MAX_VIDEO_SIZE = 1280;
@@ -208,6 +214,7 @@ public final class MediaPlayer {
     // ライブ配信は終わりがないので、途切れたら少し待ってつなぎ直す
     private void playLive(MediaInfo info, double frameRate) {
         startWatchdog();
+        startPlaylistRevalidation();
         long wait = RECONNECT_MILLIS;
         while (!stopped) {
             final long started = Clock.millis();
@@ -248,6 +255,39 @@ public final class MediaPlayer {
         }, "MarumaSign-MediaWatchdog");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    // 再生とは別に (今の FFmpeg には何もせず)、再生リストをもう一度取り直して定期的に確かめ続ける。通っている間は
+    // 見ている人に分かることは何も起きない。落ちたときだけ、そのとき確かに動いていた (チェックを始めた時点の)
+    // FFmpeg を止める。チェックの最中につなぎ直しが既に起きていれば、別の (今の) プロセスには手を出さない
+    private void startPlaylistRevalidation() {
+        final Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long nextCheck = Clock.millis() + playlistRevalidateMillis();
+                while (!stopped) {
+                    sleep(200);
+                    if (stopped || Clock.millis() < nextCheck) continue;
+                    nextCheck = Clock.millis() + playlistRevalidateMillis();
+                    final Process target = process;
+                    try {
+                        PlaylistGuard.check(url);
+                    } catch (IOException e) {
+                        if (process == target && target != null && target.isAlive()) {
+                            MarumaSign.LOGGER.info("Live playlist failed revalidation, reconnecting: "
+                                    + url + " (" + e.getMessage() + ")");
+                            target.destroyForcibly();
+                        }
+                    }
+                }
+            }
+        }, "MarumaSign-MediaPlaylistRevalidation");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static long playlistRevalidateMillis() {
+        return Long.getLong("marumasign.media.playlistRevalidateMillis", PLAYLIST_REVALIDATE_MILLIS);
     }
 
     private void play(MediaInfo info, double frameRate) throws IOException {

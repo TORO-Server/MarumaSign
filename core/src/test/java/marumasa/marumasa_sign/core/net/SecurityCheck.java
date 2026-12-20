@@ -71,6 +71,7 @@ public final class SecurityCheck {
             if (Ffmpeg.isAvailable()) {
                 secure = https(directory);
                 checkFfmpeg(directory, port, secure.getAddress().getPort());
+                checkLivePlaylistRevalidation(directory, port, server);
             } else {
                 System.out.println("skip: FFmpeg was not found, so playback through the proxy was not checked");
             }
@@ -409,6 +410,175 @@ public final class SecurityCheck {
         } finally {
             System.clearProperty("marumasign.allowLocalUrls");
         }
+    }
+
+    /**
+     * MediaPlayer (Approach D, parallel revalidation): ライブ配信の再生リストを、再生を止めずに並行して定期的に
+     * 取り直して確かめ直す (MediaPlayer.PLAYLIST_REVALIDATE_MILLIS) ことを確かめる。確認のため、システムのプロパティ
+     * (marumasign.media.playlistRevalidateMillis) で間隔を短くする。
+     *
+     * 2 つを確かめる。(1) 確かめ続けている再生リストが正しいままなら、再生リストへの要求 (確かめの経路) は間隔ごとに
+     * 増え続けるのに対し、セグメントへの要求 (再生の経路) は最初の 1 回だけで増えない。これは、確かめがつなぎ直し
+     * (FFmpeg の再起動) を一切していない証拠になる。あわせて、映像のフレームも同じ間、途切れずに届き続けることを見る。
+     * (2) 途中で再生リストが tcp:// を含む不正なものに差し替わったら、次の確かめの間隔の中で再生が止まる (それ以降
+     * フレームが届かなくなる) ことを見る。
+     */
+    private static void checkLivePlaylistRevalidation(File directory, int port, HttpServer server) throws Exception {
+        final File segment = new File(directory, "revalidate-seg.ts");
+        check("make a live test segment for revalidation", run(Arrays.asList(Ffmpeg.requireFfmpeg().getPath(), "-hide_banner",
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=15",
+                "-f", "mpegts", segment.getPath()), null) == 0);
+        final byte[] segmentBytes = Files.readAllBytes(segment.toPath());
+        final AtomicInteger segmentHits = new AtomicInteger();
+        server.createContext("/revalidate-seg.ts", new HttpHandler() {
+            @Override
+            public void handle(HttpExchange exchange) throws IOException {
+                segmentHits.incrementAndGet();
+                exchange.sendResponseHeaders(200, segmentBytes.length);
+                final OutputStream output = exchange.getResponseBody();
+                try {
+                    output.write(segmentBytes);
+                } finally {
+                    output.close();
+                }
+            }
+        });
+
+        // ENDLIST がなく、TARGETDURATION を長くしてあるので、FFmpeg はこの再生リストを「終わりのないライブ配信」
+        // として扱い、この確認の間は自分からは取り直さない (再生リストへの要求が増えるのは、確かめの経路だけ)
+        final byte[] goodManifest = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3600\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                + "#EXTINF:15.0,\nrevalidate-seg.ts\n").getBytes(StandardCharsets.UTF_8);
+        // tcp:// は FilteringProxy を通らないので、PlaylistGuard の確かめに落ちる (SSRF の抜け道)
+        final byte[] badManifest = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3600\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                + "#EXTINF:15.0,\ntcp://127.0.0.1:1/evil\n").getBytes(StandardCharsets.UTF_8);
+        final AtomicInteger manifestHits = new AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean failing = new java.util.concurrent.atomic.AtomicBoolean();
+        server.createContext("/revalidate.m3u8", new HttpHandler() {
+            @Override
+            public void handle(HttpExchange exchange) throws IOException {
+                manifestHits.incrementAndGet();
+                final byte[] content = failing.get() ? badManifest : goodManifest;
+                exchange.sendResponseHeaders(200, content.length);
+                final OutputStream output = exchange.getResponseBody();
+                try {
+                    output.write(content);
+                } finally {
+                    output.close();
+                }
+            }
+        });
+
+        System.setProperty("marumasign.allowLocalUrls", "true");
+        System.setProperty("marumasign.media.playlistRevalidateMillis", "1000");
+        try {
+            final long[] lastFrameMillis = {0};
+            final marumasa.marumasa_sign.core.media.MediaPlayer player = new marumasa.marumasa_sign.core.media.MediaPlayer(
+                    "http://127.0.0.1:" + port + "/revalidate.m3u8", new marumasa.marumasa_sign.core.media.MediaPlayer.Listener() {
+                @Override
+                public void onReady(int width, int height) {
+                }
+
+                @Override
+                public void onFailed(String reason) {
+                }
+            });
+            try {
+                player.start();
+                final int[] pixels = new int[64 * 64];
+                final long startMillis = System.currentTimeMillis();
+
+                // ウォームアップ: ffprobe (情報を調べる) と FFmpeg 自身の最初の取得が、セグメントへの要求を
+                // 1 回ずつ (計 2 回) 生む。これは再生そのもので、つなぎ直しではないので、その後増えないことを見る
+                final long warmupUntil = startMillis + 1500;
+                while (System.currentTimeMillis() < warmupUntil) {
+                    if (player.pollFrame(pixels)) lastFrameMillis[0] = System.currentTimeMillis() - startMillis;
+                    Thread.sleep(20);
+                }
+                final int segmentHitsAfterWarmup = segmentHits.get();
+
+                // (1) 再生リストが正しいままの間、確かめ続けても再生は途切れないこと
+                final long healthyUntil = startMillis + 5000;
+                while (System.currentTimeMillis() < healthyUntil) {
+                    if (player.pollFrame(pixels)) lastFrameMillis[0] = System.currentTimeMillis() - startMillis;
+                    Thread.sleep(20);
+                }
+                check("the playlist is re-fetched repeatedly on the revalidation path while it stays valid ("
+                        + manifestHits.get() + " manifest requests in 5 s with a 1 s revalidation interval)",
+                        manifestHits.get() >= 4);
+                check("the segment is not fetched again after warm-up while validation passes, showing a single "
+                        + "continuous playback session, not a reconnect each revalidation (" + segmentHitsAfterWarmup
+                        + " segment requests after warm-up, " + segmentHits.get() + " at the end of the healthy "
+                        + "window)", segmentHits.get() == segmentHitsAfterWarmup);
+                check("frames keep arriving without interruption while validation passes (last frame at "
+                        + lastFrameMillis[0] + " ms into a 5 s healthy window)", lastFrameMillis[0] > 4000);
+
+                // (2) 再生リストが不正なものに差し替わったら、次の確かめの間隔の中で再生が止まること
+                failing.set(true);
+                final long failedAtMillis = System.currentTimeMillis();
+                long lastFrameSinceFailureMillis = -1;
+                final long observeUntil = failedAtMillis + 3000;
+                while (System.currentTimeMillis() < observeUntil) {
+                    if (player.pollFrame(pixels)) lastFrameSinceFailureMillis = System.currentTimeMillis() - failedAtMillis;
+                    Thread.sleep(20);
+                }
+                check("playback stops within about one revalidation interval after the playlist starts failing "
+                        + "validation (last frame " + lastFrameSinceFailureMillis + " ms after the bad playlist was "
+                        + "served, with a 1 s interval)", lastFrameSinceFailureMillis >= 0 && lastFrameSinceFailureMillis < 2500);
+
+                boolean sawFrameAfterQuiet = false;
+                final long quietUntil = System.currentTimeMillis() + 2000;
+                while (System.currentTimeMillis() < quietUntil) {
+                    if (player.pollFrame(pixels)) sawFrameAfterQuiet = true;
+                    Thread.sleep(20);
+                }
+                check("playback stays stopped (does not keep reconnecting and failing silently forever without "
+                        + "exposing the viewer) while the playlist keeps failing validation", !sawFrameAfterQuiet);
+            } finally {
+                player.stop();
+            }
+
+            checkVodUnaffectedByPlaylistRevalidation(directory, port);
+        } finally {
+            System.clearProperty("marumasign.media.playlistRevalidateMillis");
+            System.clearProperty("marumasign.allowLocalUrls");
+        }
+    }
+
+    // ふつうの (ライブでない) 再生は、再生リストの確かめをする経路 (playLive) に入らないので、この短い間隔の
+    // 影響を受けず、始めから終わりまで途切れずに続くこと
+    private static void checkVodUnaffectedByPlaylistRevalidation(File directory, int port) throws Exception {
+        final File clip = new File(directory, "vod-revalidate.mp4");
+        check("make a VOD test video for the revalidation check", run(Arrays.asList(Ffmpeg.requireFfmpeg().getPath(), "-hide_banner",
+                "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=5",
+                "-pix_fmt", "yuv420p", clip.getPath()), null) == 0);
+        files.put("/vod-revalidate.mp4", Files.readAllBytes(clip.toPath()));
+
+        final long startMillis = System.currentTimeMillis();
+        final long[] lastFrameMillis = {0};
+        final marumasa.marumasa_sign.core.media.MediaPlayer player = new marumasa.marumasa_sign.core.media.MediaPlayer(
+                "http://127.0.0.1:" + port + "/vod-revalidate.mp4", new marumasa.marumasa_sign.core.media.MediaPlayer.Listener() {
+            @Override
+            public void onReady(int width, int height) {
+            }
+
+            @Override
+            public void onFailed(String reason) {
+                System.out.println("  VOD playback for the revalidation check failed: " + reason);
+            }
+        });
+        try {
+            player.start();
+            final int[] pixels = new int[64 * 64];
+            final long until = System.currentTimeMillis() + 8000;
+            while (System.currentTimeMillis() < until) {
+                if (player.pollFrame(pixels)) lastFrameMillis[0] = System.currentTimeMillis() - startMillis;
+                Thread.sleep(20);
+            }
+        } finally {
+            player.stop();
+        }
+        check("a non-live (VOD) playback is unaffected by the short live playlist revalidation interval (last frame at "
+                + lastFrameMillis[0] + " ms)", lastFrameMillis[0] > 4000);
     }
 
     // 少しずつしか送らないサーバーを ffprobe が調べている間に再生を止めたら、ffprobe も終わる (つながりが切れる) こと。
