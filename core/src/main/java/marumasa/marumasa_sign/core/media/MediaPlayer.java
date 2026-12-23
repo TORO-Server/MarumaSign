@@ -9,6 +9,7 @@ import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
 import javax.sound.sampled.SourceDataLine;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -50,8 +51,7 @@ public final class MediaPlayer {
     private static final long STALL_MILLIS = 15000;
     // ライブ配信の再生リストを、再生を止めずに並行してもう一度取り直し、確かめ直すまでの間隔 (ミリ秒)。
     // 確かめている間も再生はそのまま続け、通っている間は見ている人に分かることは何も起きない。
-    // 落ちたとき (例えば tcp:// などへ書き換えられていたとき) だけ、そのときの FFmpeg を止めてつなぎ直させる
-    // (つなぎ直すと play の最初で PlaylistGuard.check がもう一度動く)。見えてしまう途切れの長さは、この間隔で決まる。
+    // 落ちたとき (例えば tcp:// などへ書き換えられていたとき) だけ、映像と音声を止め、次に確認が通るまで待つ。
     // 確認のため、システムのプロパティ marumasign.media.playlistRevalidateMillis で変えられる (既定はこの値)
     private static final long PLAYLIST_REVALIDATE_MILLIS = 60000;
 
@@ -77,10 +77,9 @@ public final class MediaPlayer {
     private final Listener listener;
 
     private volatile boolean stopped;
-    private volatile Process process;
-    private volatile ServerSocket audioServer;
-    private volatile ServerSocket videoServer;
-    private volatile SourceDataLine line;
+    private volatile Process probeProcess;
+    private volatile Attempt attempt;
+    private volatile boolean playlistBlocked;
     // 音量 (0 - 1)
     private volatile float gain = 1f;
 
@@ -92,12 +91,19 @@ public final class MediaPlayer {
     private int[] pendingFrame;
     private boolean frameAvailable;
 
-    // 時計: 音声があれば、実際に鳴った位置に映像を合わせる
-    private volatile boolean audioRunning;
-    private volatile long audioWrittenFrames;
-    private long startNanos;
-    // 最後に映像か音声が届いた時刻 (System.nanoTime)
-    private volatile long lastDataNanos;
+    // つなぎ直したあとも、前の接続のスレッドは自分の再生だけを参照する。
+    private static final class Attempt {
+        volatile boolean cancelled;
+        volatile Process process;
+        volatile ServerSocket audioServer;
+        volatile ServerSocket videoServer;
+        volatile Socket audioSocket;
+        volatile Socket videoSocket;
+        volatile SourceDataLine line;
+        volatile boolean audioRunning;
+        long startNanos;
+        volatile long lastDataNanos = System.nanoTime();
+    }
 
     public MediaPlayer(String url, Listener listener) {
         this.url = url;
@@ -128,34 +134,56 @@ public final class MediaPlayer {
     }
 
     public void stop() {
-        stopped = true;
-        closeAttempt();
+        final Attempt current;
+        synchronized (frameLock) {
+            stopped = true;
+            current = attempt;
+            if (current != null) current.cancelled = true;
+        }
+        final Process probing = probeProcess;
+        if (probing != null) probing.destroyForcibly();
+        closeAttempt(current);
     }
 
-    // この再生のために動かしたプロセス (ffprobe など)。止めたとき (closeAttempt) に一緒に止める
+    // この再生のために動かした ffprobe。止めたときに一緒に止める
     void track(Process running) {
-        process = running;
-        // 動かしている間に止められていたら、closeAttempt はこのプロセスを知らないので、ここで止める
+        probeProcess = running;
+        // 動かしている間に止められていたら、ここで止める
         if (stopped) running.destroyForcibly();
     }
 
     // 1 回分の再生で使った FFmpeg と通信と音声の出力を閉じる
-    private void closeAttempt() {
-        final Process running = process;
+    private void closeAttempt(Attempt current) {
+        if (current == null) return;
+        synchronized (frameLock) {
+            current.cancelled = true;
+        }
+        close(current.videoServer);
+        close(current.audioServer);
+        close(current.videoSocket);
+        close(current.audioSocket);
+        final Process running = current.process;
         if (running != null) running.destroyForcibly();
-        for (ServerSocket server : new ServerSocket[]{audioServer, videoServer}) {
-            if (server == null) continue;
-            try {
-                server.close();
-            } catch (IOException e) {
-                // 既に閉じている
-            }
+        synchronized (current) {
+            closeAudio(current.line);
+            current.line = null;
         }
-        final SourceDataLine openLine = line;
-        if (openLine != null) {
-            openLine.stop();
-            openLine.close();
+    }
+
+    private static void close(Closeable connection) {
+        if (connection == null) return;
+        try {
+            connection.close();
+        } catch (IOException e) {
+            // 既に閉じている
         }
+    }
+
+    private static void closeAudio(SourceDataLine open) {
+        if (open == null || !open.isOpen()) return;
+        open.stop();
+        open.flush();
+        open.close();
     }
 
     /**
@@ -163,7 +191,7 @@ public final class MediaPlayer {
      */
     public boolean pollFrame(int[] dst) {
         synchronized (frameLock) {
-            if (!frameAvailable) return false;
+            if (playlistBlocked || !frameAvailable) return false;
             System.arraycopy(pendingFrame, 0, dst, 0, Math.min(dst.length, pendingFrame.length));
             frameAvailable = false;
             return true;
@@ -217,15 +245,19 @@ public final class MediaPlayer {
         startPlaylistRevalidation();
         long wait = RECONNECT_MILLIS;
         while (!stopped) {
+            // 再検証が落ちている間は、再生用の接続を作り直さない。
+            while (!stopped && playlistBlocked) sleep(100);
+            if (stopped) return;
             final long started = Clock.millis();
-            lastDataNanos = System.nanoTime();
             try {
                 play(info, frameRate);
-                if (!stopped) MarumaSign.LOGGER.info("Live stream ended, reconnecting: " + url);
+                if (!stopped && !playlistBlocked) MarumaSign.LOGGER.info("Live stream ended, reconnecting: " + url);
             } catch (IOException e) {
-                if (!stopped) MarumaSign.LOGGER.info("Live stream failed, reconnecting: " + url + " (" + e.getMessage() + ")");
-            } finally {
-                closeAttempt();
+                if (!stopped && !playlistBlocked) MarumaSign.LOGGER.info("Live stream failed, reconnecting: " + url + " (" + e.getMessage() + ")");
+            }
+            if (playlistBlocked) {
+                wait = RECONNECT_MILLIS;
+                continue;
             }
             if (Clock.millis() - started > STABLE_MILLIS) wait = RECONNECT_MILLIS;
             final long until = Clock.millis() + wait;
@@ -243,12 +275,13 @@ public final class MediaPlayer {
             public void run() {
                 while (!stopped) {
                     sleep(1000);
-                    final Process running = process;
+                    final Attempt current = attempt;
+                    final Process running = current == null ? null : current.process;
                     if (running != null && running.isAlive()
-                            && System.nanoTime() - lastDataNanos > STALL_MILLIS * 1000000L) {
+                            && !current.cancelled && System.nanoTime() - current.lastDataNanos > STALL_MILLIS * 1000000L) {
                         MarumaSign.LOGGER.info("Live stream stalled: " + url);
                         running.destroyForcibly();
-                        lastDataNanos = System.nanoTime();
+                        current.lastDataNanos = System.nanoTime();
                     }
                 }
             }
@@ -258,8 +291,7 @@ public final class MediaPlayer {
     }
 
     // 再生とは別に (今の FFmpeg には何もせず)、再生リストをもう一度取り直して定期的に確かめ続ける。通っている間は
-    // 見ている人に分かることは何も起きない。落ちたときだけ、そのとき確かに動いていた (チェックを始めた時点の)
-    // FFmpeg を止める。チェックの最中につなぎ直しが既に起きていれば、別の (今の) プロセスには手を出さない
+    // 見ている人に分かることは何も起きない。落ちたときだけ、今の受信と公開を止め、次に確認が通るまで待つ。
     private void startPlaylistRevalidation() {
         final Thread thread = new Thread(new Runnable() {
             @Override
@@ -269,15 +301,20 @@ public final class MediaPlayer {
                     sleep(200);
                     if (stopped || Clock.millis() < nextCheck) continue;
                     nextCheck = Clock.millis() + playlistRevalidateMillis();
-                    final Process target = process;
                     try {
                         PlaylistGuard.check(url);
+                        playlistBlocked = false;
                     } catch (IOException e) {
-                        if (process == target && target != null && target.isAlive()) {
-                            MarumaSign.LOGGER.info("Live playlist failed revalidation, reconnecting: "
-                                    + url + " (" + e.getMessage() + ")");
-                            target.destroyForcibly();
+                        final Attempt current;
+                        synchronized (frameLock) {
+                            playlistBlocked = true;
+                            frameAvailable = false;
+                            current = attempt;
+                            if (current != null) current.cancelled = true;
                         }
+                        closeAttempt(current);
+                        MarumaSign.LOGGER.info("Live playlist failed revalidation, playback blocked: "
+                                + url + " (" + e.getMessage() + ")");
                     }
                 }
             }
@@ -291,9 +328,27 @@ public final class MediaPlayer {
     }
 
     private void play(MediaInfo info, double frameRate) throws IOException {
+        final Attempt current;
+        synchronized (frameLock) {
+            if (stopped || playlistBlocked) return;
+            current = new Attempt();
+            attempt = current;
+        }
+        try {
+            play(info, frameRate, current);
+        } finally {
+            closeAttempt(current);
+            synchronized (frameLock) {
+                if (attempt == current) attempt = null;
+            }
+        }
+    }
+
+    private void play(MediaInfo info, double frameRate, Attempt current) throws IOException {
         // ライブ配信は、途切れるたびにここへ戻って再生リストをもう一度取りに行く (playLive)。そのたびに、
         // 最初の確認のあとで再生リストの中身が書き換えられていないかも確かめ直す
         PlaylistGuard.check(url);
+        if (current.cancelled) return;
         final List<String> command = new ArrayList<String>();
         command.add(Ffmpeg.requireFfmpeg().getPath());
         add(command, "-hide_banner", "-loglevel", "error", "-nostdin");
@@ -318,37 +373,42 @@ public final class MediaPlayer {
             // 1 フレームが数 MB あるので、受信バッファを大きくしておく
             server.setReceiveBufferSize(VIDEO_BUFFER_SIZE);
             server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 1);
-            videoServer = server;
+            current.videoServer = server;
+            if (current.cancelled) return;
             // リトルエンディアンの int として読むと ARGB になる並び
             add(command, "-pix_fmt", "bgra", "-f", "rawvideo", "tcp://127.0.0.1:" + server.getLocalPort());
         }
         if (info.hasAudio) {
             final ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
-            audioServer = server;
+            current.audioServer = server;
+            if (current.cancelled) return;
             // 途切れた部分は無音で埋め、時刻 0 から隙間なく並べる (映像と同じ時刻の基準にする)
             add(command, "-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0",
                     "-ac", String.valueOf(CHANNELS), "-ar", String.valueOf(SAMPLE_RATE),
                     "-f", "s16le", "tcp://127.0.0.1:" + server.getLocalPort());
-            startAudioThread(server);
+            startAudioThread(current, server);
         }
 
         final ProcessBuilder builder = new ProcessBuilder(command);
         FilteringProxy.apply(builder, url);
-        final Process started = Ffmpeg.start(builder.redirectErrorStream(false));
-        // 起動している間に止められていたら、ここで止める (stop は、まだこのプロセスを知らない。止めないと、
-        // 誰も読まない映像の接続に書き込もうとして止まったまま、いつまでも残る)
-        track(started);
+        final Process started;
+        synchronized (frameLock) {
+            if (current.cancelled) return;
+            started = Ffmpeg.start(builder.redirectErrorStream(false));
+            current.process = started;
+        }
         started.getOutputStream().close();
         final StringBuilder errors = new StringBuilder();
         drain(started.getErrorStream(), errors);
-        startNanos = System.nanoTime();
+        current.startNanos = System.nanoTime();
 
         drain(started.getInputStream(), null);
         if (info.hasVideo) {
-            final Socket socket = acceptVideo(videoServer, started);
+            final Socket socket = acceptVideo(current, started);
             if (socket != null) {
                 try {
-                    readFrames(socket.getInputStream(), frameRate);
+                    current.videoSocket = socket;
+                    if (!current.cancelled) readFrames(current, socket.getInputStream(), frameRate);
                 } finally {
                     socket.close();
                 }
@@ -365,9 +425,10 @@ public final class MediaPlayer {
     }
 
     // FFmpeg からの映像の接続を待つ。接続する前に FFmpeg が終了した (URL が開けなかったなど) 場合は null
-    private Socket acceptVideo(ServerSocket server, Process started) throws IOException {
+    private Socket acceptVideo(Attempt current, Process started) throws IOException {
+        final ServerSocket server = current.videoServer;
         server.setSoTimeout(500);
-        while (!stopped) {
+        while (!current.cancelled) {
             try {
                 return server.accept();
             } catch (SocketTimeoutException e) {
@@ -385,7 +446,7 @@ public final class MediaPlayer {
 
     // ---------- 映像 ----------
 
-    private void readFrames(InputStream stream, double frameRate) throws IOException {
+    private void readFrames(Attempt current, InputStream stream, double frameRate) throws IOException {
         final DataInputStream input = new DataInputStream(stream);
         final byte[] bytes = new byte[width * height * 4];
         final ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
@@ -393,35 +454,38 @@ public final class MediaPlayer {
         final long frameMicros = frameRate > 0 ? (long) (1000000.0 / frameRate) : 0;
         long lastShown = 0;
 
-        for (long index = 0; !stopped; index++) {
+        for (long index = 0; !current.cancelled; index++) {
             try {
                 input.readFully(bytes);
             } catch (EOFException e) {
                 return;
             }
-            lastDataNanos = System.nanoTime();
+            if (current.cancelled) return;
+            current.lastDataNanos = System.nanoTime();
             // 最初のフレームが届いた時点を再生の開始とする (それまでの時間は FFmpeg の準備にかかった時間)
-            if (index == 0) startNanos = System.nanoTime();
+            if (index == 0) current.startNanos = System.nanoTime();
             if (frameMicros > 0) {
                 final long due = index * frameMicros;
                 // 通信が止まるなどして大きく遅れたときは、遅れた分を時計から差し引いて、ここから表示し直す。
                 // 音声に合わせている場合は、音声も同じだけ止まっているので、そのままでよい
-                if (!usesAudioClock() && clockMicros() - due > RESYNC_MICROS) {
-                    startNanos += (clockMicros() - due) * 1000;
+                if (!usesAudioClock(current) && clockMicros(current) - due > RESYNC_MICROS) {
+                    current.startNanos += (clockMicros(current) - due) * 1000;
                     lastShown = due;
                 }
                 // 表示する時刻まで待つ
                 long now;
-                while (!stopped && (now = clockMicros()) < due) {
+                while (!current.cancelled && (now = clockMicros(current)) < due) {
                     sleep(Math.min(10, Math.max(1, (due - now) / 1000)));
                 }
                 // 遅れているフレームは飛ばす。ただし、長く止まって見えないように時々は表示する
-                if (clockMicros() > due + frameMicros * 2 && due - lastShown < 250000) continue;
+                if (current.cancelled) return;
+                if (clockMicros(current) > due + frameMicros * 2 && due - lastShown < 250000) continue;
                 lastShown = due;
             }
             buffer.clear();
             buffer.asIntBuffer().get(pixels);
             synchronized (frameLock) {
+                if (current.cancelled || playlistBlocked) return;
                 System.arraycopy(pixels, 0, pendingFrame, 0, pixels.length);
                 frameAvailable = true;
             }
@@ -429,17 +493,17 @@ public final class MediaPlayer {
     }
 
     // 再生位置 (マイクロ秒)
-    private long clockMicros() {
-        final SourceDataLine open = line;
-        if (audioRunning && open != null) {
+    private long clockMicros(Attempt current) {
+        final SourceDataLine open = current.line;
+        if (current.audioRunning && open != null) {
             return open.getMicrosecondPosition();
         }
-        return (System.nanoTime() - startNanos) / 1000;
+        return (System.nanoTime() - current.startNanos) / 1000;
     }
 
     // 実際に鳴った音声の位置を時計にしているかどうか
-    private boolean usesAudioClock() {
-        return audioRunning && line != null;
+    private boolean usesAudioClock(Attempt current) {
+        return current.audioRunning && current.line != null;
     }
 
     private static void sleep(long millis) {
@@ -452,21 +516,22 @@ public final class MediaPlayer {
 
     // ---------- 音声 ----------
 
-    private void startAudioThread(final ServerSocket server) {
+    private void startAudioThread(final Attempt current, final ServerSocket server) {
         final Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
                     final Socket socket = server.accept();
                     try {
-                        playAudio(socket.getInputStream());
+                        current.audioSocket = socket;
+                        if (!current.cancelled) playAudio(current, socket.getInputStream());
                     } finally {
                         socket.close();
                     }
                 } catch (Exception e) {
-                    if (!stopped) MarumaSign.LOGGER.info("Audio stopped: " + url + " (" + e + ")");
+                    if (!current.cancelled) MarumaSign.LOGGER.info("Audio stopped: " + url + " (" + e + ")");
                 } finally {
-                    audioRunning = false;
+                    current.audioRunning = false;
                 }
             }
         }, "MarumaSign-Audio");
@@ -474,48 +539,51 @@ public final class MediaPlayer {
         thread.start();
     }
 
-    private void playAudio(InputStream input) throws IOException {
+    private void playAudio(Attempt current, InputStream input) throws IOException {
         final AudioFormat format = new AudioFormat(SAMPLE_RATE, 16, CHANNELS, true, false);
         SourceDataLine open = null;
         try {
-            open = (SourceDataLine) AudioSystem.getLine(new DataLine.Info(SourceDataLine.class, format));
-            // 0.2 秒分のバッファ。小さいほど映像とのずれが少ない
-            open.open(format, SAMPLE_RATE * BYTES_PER_SAMPLE_FRAME / 5);
-            open.start();
-        } catch (Exception e) {
-            // 音を出せない環境では、読み捨てて映像だけを再生する
-            MarumaSign.LOGGER.info("Audio output is not available (" + e + ")");
-            open = null;
-        }
-        line = open;
-        audioRunning = open != null;
-
-        try {
+            try {
+                open = (SourceDataLine) AudioSystem.getLine(new DataLine.Info(SourceDataLine.class, format));
+                // 0.2 秒分のバッファ。小さいほど映像とのずれが少ない
+                open.open(format, SAMPLE_RATE * BYTES_PER_SAMPLE_FRAME / 5);
+                synchronized (current) {
+                    if (current.cancelled) return;
+                    open.start();
+                    current.line = open;
+                    current.audioRunning = true;
+                }
+            } catch (Exception e) {
+                // 音を出せない環境では、読み捨てて映像だけを再生する
+                MarumaSign.LOGGER.info("Audio output is not available (" + e + ")");
+                closeAudio(open);
+                open = null;
+            }
             final byte[] buffer = new byte[BYTES_PER_SAMPLE_FRAME * 2048];
             int filled = 0;
-            while (!stopped) {
+            while (!current.cancelled) {
                 final int read = input.read(buffer, filled, buffer.length - filled);
-                if (read < 0) break;
-                lastDataNanos = System.nanoTime();
+                if (read < 0 || current.cancelled) break;
+                current.lastDataNanos = System.nanoTime();
                 filled += read;
                 // 左右そろった単位でだけ書き込む
                 final int usable = filled - filled % BYTES_PER_SAMPLE_FRAME;
                 if (usable == 0) continue;
                 if (open != null) {
                     applyGain(buffer, usable, gain);
+                    if (current.cancelled) break;
                     open.write(buffer, 0, usable);
-                    audioWrittenFrames += usable / BYTES_PER_SAMPLE_FRAME;
                 }
                 System.arraycopy(buffer, usable, buffer, 0, filled - usable);
                 filled -= usable;
             }
-            if (open != null && !stopped) open.drain();
+            if (open != null && !current.cancelled) open.drain();
         } finally {
             // 開いた出力は、ここでも閉じる。出力を開いている途中で止められると、止める側 (closeAttempt) はまだこの出力を
             // 知らないので閉じられず、開いたまま残っていた (音の出力の数には限りがあり、残るとほかの動画の音が出なくなる)
-            if (open != null) {
-                open.stop();
-                open.close();
+            synchronized (current) {
+                closeAudio(open);
+                current.line = null;
             }
         }
     }

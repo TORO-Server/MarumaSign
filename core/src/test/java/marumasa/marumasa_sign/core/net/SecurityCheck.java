@@ -452,12 +452,15 @@ public final class SecurityCheck {
         final byte[] badManifest = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3600\n#EXT-X-MEDIA-SEQUENCE:0\n"
                 + "#EXTINF:15.0,\ntcp://127.0.0.1:1/evil\n").getBytes(StandardCharsets.UTF_8);
         final AtomicInteger manifestHits = new AtomicInteger();
+        final AtomicInteger badManifestHits = new AtomicInteger();
         final java.util.concurrent.atomic.AtomicBoolean failing = new java.util.concurrent.atomic.AtomicBoolean();
         server.createContext("/revalidate.m3u8", new HttpHandler() {
             @Override
             public void handle(HttpExchange exchange) throws IOException {
                 manifestHits.incrementAndGet();
-                final byte[] content = failing.get() ? badManifest : goodManifest;
+                final boolean bad = failing.get();
+                if (bad) badManifestHits.incrementAndGet();
+                final byte[] content = bad ? badManifest : goodManifest;
                 exchange.sendResponseHeaders(200, content.length);
                 final OutputStream output = exchange.getResponseBody();
                 try {
@@ -521,9 +524,10 @@ public final class SecurityCheck {
                     if (player.pollFrame(pixels)) lastFrameSinceFailureMillis = System.currentTimeMillis() - failedAtMillis;
                     Thread.sleep(20);
                 }
+                check("the invalid playlist is actually fetched during revalidation", badManifestHits.get() > 0);
                 check("playback stops within about one revalidation interval after the playlist starts failing "
                         + "validation (last frame " + lastFrameSinceFailureMillis + " ms after the bad playlist was "
-                        + "served, with a 1 s interval)", lastFrameSinceFailureMillis >= 0 && lastFrameSinceFailureMillis < 2500);
+                        + "served, with a 1 s interval; -1 means no frame arrived after the switch)", lastFrameSinceFailureMillis < 2500);
 
                 boolean sawFrameAfterQuiet = false;
                 final long quietUntil = System.currentTimeMillis() + 2000;
