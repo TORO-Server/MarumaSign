@@ -1,0 +1,186 @@
+name: Watch LiteLoader Release
+
+# https://dl.liteloader.com/versions/versions.json の状態を確認し、
+# HTTP 200 になったときだけ現行 main から release.yml を新規実行する。
+# 異常ステータス（500 等）が続く間は何もせず正常終了する。
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      mock_status_code:
+        description: 'Testing only: mock HTTP status code (requires dry_run=true)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Testing only: log branch decision without dispatching release.yml'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: watch-liteloader-release
+  cancel-in-progress: false
+
+env:
+  CHECK_URL: https://dl.liteloader.com/versions/versions.json
+  TARGET_WORKFLOW: release.yml
+  TARGET_REF: main
+  TARGET_RELEASE: v4.2.1
+
+jobs:
+  watch:
+    name: Check LiteLoader and trigger release
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Check LiteLoader endpoint
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MOCK_STATUS: ${{ inputs.mock_status_code || '' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          SOURCE="live"
+          RELEASE_EXISTS="false"
+
+          if [ -n "${MOCK_STATUS}" ]; then
+            if [[ ! "${MOCK_STATUS}" =~ ^[0-9]{3}$ ]]; then
+              echo "::error::mock_status_code must be a 3-digit HTTP status code."
+              exit 1
+            fi
+            if [ "${DRY_RUN}" != "true" ]; then
+              echo "::error::mock_status_code requires dry_run=true to prevent accidental release dispatch."
+              exit 1
+            fi
+            HTTP_CODE="${MOCK_STATUS}"
+            SOURCE="mock"
+            echo "Using mocked HTTP status code: ${HTTP_CODE} (dry_run=${DRY_RUN})"
+          else
+            if [ "${DRY_RUN}" != "true" ]; then
+              if gh release view "${TARGET_RELEASE}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+                RELEASE_EXISTS="true"
+                echo "Release ${TARGET_RELEASE} already exists. Skipping check and dispatch."
+                {
+                  echo "http_code=skipped"
+                  echo "source=release-exists"
+                  echo "release_exists=true"
+                  echo "should_trigger=false"
+                } >> "${GITHUB_OUTPUT}"
+                {
+                  echo "### Watch LiteLoader Release"
+                  echo "- Result: skipped (release \`${TARGET_RELEASE}\` already exists)"
+                } >> "${GITHUB_STEP_SUMMARY}"
+                exit 0
+              fi
+            fi
+
+            RAW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --retry 2 --retry-delay 3 "${CHECK_URL}" || true)"
+            if [[ "${RAW_CODE}" =~ ^[0-9]{3}$ ]]; then
+              HTTP_CODE="${RAW_CODE}"
+            else
+              HTTP_CODE="000"
+            fi
+            echo "Checked ${CHECK_URL}: HTTP ${HTTP_CODE}"
+          fi
+
+          if [ "${HTTP_CODE}" = "200" ]; then
+            SHOULD_TRIGGER="true"
+            echo "HTTP 200 detected (source=${SOURCE}). Release workflow trigger branch selected."
+          else
+            SHOULD_TRIGGER="false"
+            echo "Endpoint returned HTTP ${HTTP_CODE} (source=${SOURCE}). No action taken; exiting cleanly."
+          fi
+
+          {
+            echo "http_code=${HTTP_CODE}"
+            echo "source=${SOURCE}"
+            echo "release_exists=${RELEASE_EXISTS}"
+            echo "should_trigger=${SHOULD_TRIGGER}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Watch LiteLoader Release"
+            echo "- Event: \`${GITHUB_EVENT_NAME}\`"
+            echo "- Source: \`${SOURCE}\`"
+            echo "- Dry run: \`${DRY_RUN}\`"
+            echo "- Target URL: \`${CHECK_URL}\`"
+            echo "- HTTP status: \`${HTTP_CODE}\`"
+            echo "- Release exists (\`${TARGET_RELEASE}\`): \`${RELEASE_EXISTS}\`"
+            echo "- Trigger selected: \`${SHOULD_TRIGGER}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Dispatch and verify release workflow
+        if: steps.check.outputs.should_trigger == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.check.outputs.source }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "[dry-run] HTTP 200 branch reached (source=${SOURCE})."
+            echo "[dry-run] Would run: gh workflow run ${TARGET_WORKFLOW} --repo ${GITHUB_REPOSITORY} --ref ${TARGET_REF}"
+            echo "[dry-run] Would track the newly created workflow_dispatch run without rerunning old runs."
+            echo "[dry-run] Would run: gh release view ${TARGET_RELEASE} --repo ${GITHUB_REPOSITORY}"
+            {
+              echo "- Action: dry-run (would dispatch \`${TARGET_WORKFLOW}\` on \`${TARGET_REF}\`, watch new run, verify \`${TARGET_RELEASE}\`)"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          PREV_MAX_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${TARGET_WORKFLOW}/runs?event=workflow_dispatch&per_page=10" | jq -r '[.workflow_runs[].id] | max // 0')"
+          echo "Previous max workflow_dispatch run ID for ${TARGET_WORKFLOW}: ${PREV_MAX_ID}"
+
+          echo "Dispatching ${TARGET_WORKFLOW} on ${TARGET_REF}..."
+          gh workflow run "${TARGET_WORKFLOW}" --repo "${GITHUB_REPOSITORY}" --ref "${TARGET_REF}"
+
+          RUN_ID=""
+          for i in $(seq 1 18); do
+            sleep 10
+            RUN_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${TARGET_WORKFLOW}/runs?event=workflow_dispatch&per_page=10" | jq -r --argjson prev "${PREV_MAX_ID}" '[.workflow_runs[] | select(.id > $prev)] | sort_by(.id) | first | .id // empty')"
+            if [ -n "${RUN_ID}" ]; then
+              break
+            fi
+            echo "Waiting for new ${TARGET_WORKFLOW} run to appear (attempt ${i}/18)..."
+          done
+
+          if [ -z "${RUN_ID}" ]; then
+            echo "::error::Timed out waiting for newly dispatched ${TARGET_WORKFLOW} run."
+            exit 1
+          fi
+
+          echo "Tracking newly created run ID: ${RUN_ID}"
+          set +e
+          gh run watch "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --exit-status
+          WATCH_RC=$?
+          set -e
+
+          RUN_META="$(gh run view "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --json status,conclusion,url)"
+          echo "Tracked run result: ${RUN_META}"
+          {
+            echo "- Dispatched run ID: \`${RUN_ID}\`"
+            echo "- Dispatched run result: \`${RUN_META}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${WATCH_RC}" -ne 0 ]; then
+            echo "::error::Dispatched ${TARGET_WORKFLOW} run ${RUN_ID} did not succeed."
+            exit "${WATCH_RC}"
+          fi
+
+          echo "Verifying release ${TARGET_RELEASE} exists..."
+          RELEASE_META="$(gh release view "${TARGET_RELEASE}" --repo "${GITHUB_REPOSITORY}" --json tagName,name,url,publishedAt)"
+          echo "Verified release: ${RELEASE_META}"
+          {
+            echo "- Verified release: \`${RELEASE_META}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
