@@ -15,7 +15,7 @@ public final class SignItems {
 
     public static void install(Minecraft mc) {
         if (handledByLoader) return;
-        // ローダーに仕組みがない場合 (LiteLoader) は、ゲームが持っているレンダラーを差し替える。
+        // ローダーに仕組みがない場合は、ゲームが持っているレンダラーを差し替える。
         // 元に戻されることがあるので、毎 tick 確認する
         VanillaInstaller.install(mc);
     }

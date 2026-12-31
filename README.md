@@ -9,12 +9,11 @@
 
 ## ダウンロードするファイル
 
-使っているローダー (Mod を読み込む仕組み) に合わせて、次のどちらかを `mods` フォルダに入れてください。
+使っているローダー (Mod を読み込む仕組み) に合わせて、次のファイルを `mods` フォルダに入れてください。
 
 | ローダー | ファイル |
 | --- | --- |
 | Fabric / Forge / NeoForge | `MarumaSign-<バージョン>.jar` (Minecraft のどのバージョンでも同じファイル) |
-| LiteLoader | `MarumaSign-<バージョン>-liteloader-mc<Minecraft のバージョン>.litemod` (Minecraft のバージョンに合ったもの) |
 
 最新のファイルは、[Releases](https://github.com/TORO-Server/MarumaSign/releases) にあります。
 対応する Minecraft のバージョンとローダーの組み合わせは、[`targets.json`](targets.json) にあります。

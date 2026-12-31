@@ -178,8 +178,6 @@ OptiFine、Iris、Oculus などの影 Mod とシェーダーパックを使っ�
 | `dist` | 配布するファイルの組み立て |
 | `tools` | 対応表の生成と、実機での動作確認を自動で行うスクリプト |
 
-LiteLoader だけ配布ファイルが分かれているのは、LiteLoader が Mod ごとに対応する Minecraft のバージョンを 1 つしか指定できないためです (`dist/build.gradle` の `litemod` の作業)。
-
 対応するバージョンの一覧は `targets.json` にあり、`tools/gen_targets.py` から生成します。
 Minecraft 1.14 以降向けの実装のうち、バージョンによって細部が違うファイルは `tools/gen_adapters.py` から生成します (生成したファイルも置いてあるので、ビルドには必要ありません)。
 

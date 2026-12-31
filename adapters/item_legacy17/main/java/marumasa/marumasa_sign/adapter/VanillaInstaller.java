@@ -14,7 +14,7 @@ import java.lang.reflect.Field;
 import java.util.Map;
 
 /**
- * LiteLoader (Vanilla) 向けにゲームのフィールドや表を差し替える。
+ * バニラ向けにゲームのフィールドや表を差し替える。
  */
 final class VanillaInstaller {
 

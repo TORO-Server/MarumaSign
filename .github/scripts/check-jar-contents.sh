@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 配布する jar / litemod に、この Mod 自身のもの以外 (ライブラリのクラスなど) が入っていないことを確かめる。
+# 配布する jar に、この Mod 自身のもの以外 (ライブラリのクラスなど) が入っていないことを確かめる。
 # 許すもの: marumasa/ のクラス、marumasa_sign/ と assets/ の資源、META-INF/ (Fabric の中の jar を含む)、
 # ローダーが読む説明のファイル、ライセンスの文
 set -euo pipefail
@@ -7,7 +7,7 @@ set -euo pipefail
 dir="${1:?usage: check-jar-contents.sh <directory>}"
 status=0
 found=0
-allowed='^(marumasa/|marumasa_sign/|assets/|META-INF/|data/|pack\.mcmeta$|mcmod\.info$|fabric\.mod\.json$|litemod\.json$|LICENSE_marumasa_sign$)'
+allowed='^(marumasa/|marumasa_sign/|assets/|META-INF/|data/|pack\.mcmeta$|mcmod\.info$|fabric\.mod\.json$|LICENSE_marumasa_sign$)'
 
 check() {
   local label="$1" listing="$2"
@@ -20,7 +20,7 @@ check() {
   fi
 }
 
-for archive in "$dir"/*.jar "$dir"/*.litemod; do
+for archive in "$dir"/*.jar; do
   [ -e "$archive" ] || continue
   found=1
   check "$archive" "$(unzip -Z1 "$archive")"
@@ -34,7 +34,7 @@ for archive in "$dir"/*.jar "$dir"/*.litemod; do
 done
 
 if [ "$found" -eq 0 ]; then
-  echo "::error::$dir に jar も litemod もありません"
+  echo "::error::$dir に jar がありません"
   exit 1
 fi
 exit "$status"

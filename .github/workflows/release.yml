@@ -70,7 +70,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/build/libs/*.jar
-            dist/build/libs/*.litemod
           fail_on_unmatched_files: true
           draft: false
           prerelease: false

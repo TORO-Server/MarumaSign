@@ -7,7 +7,6 @@
 - NeoForge: Iris (と Sodium)
 - Forge 1.16.5 以降: Oculus (と Rubidium / Embeddium)
 - Forge 1.7.10 - 1.15.2: OptiFine
-- LiteLoader: OptiFine (Mod としてではなく、起動用のプロファイルに組み込む)
 """
 
 import json
@@ -498,7 +497,7 @@ def resolve(loader, minecraft, cache_dir, pack_slug=SHADER_PACK, shader_mod=None
     """
     library = None
     try:
-        if shader_mod == "optifine" and loader not in ("forge", "liteloader"):
+        if shader_mod == "optifine" and loader != "forge":
             return None
         if loader in ("fabric", "neoforge"):
             mods = newest_working("iris", loader, minecraft, cache_dir, loader_version=loader_version)
@@ -509,14 +508,6 @@ def resolve(loader, minecraft, cache_dir, pack_slug=SHADER_PACK, shader_mod=None
         elif loader == "forge":
             optifine = optifine_file(minecraft, forge=True)
             mods = [optifine] if optifine else None
-            name, config = "OptiFine", "optionsshaders.txt"
-        elif loader == "liteloader":
-            # LiteLoader には OptiFine を Mod として読み込む仕組みがないので、起動用のプロファイルに組み込む
-            optifine = optifine_file(minecraft)
-            if optifine is None:
-                return None
-            download(optifine[1], cache_dir / optifine[0])
-            mods, library = [], cache_dir / optifine[0]
             name, config = "OptiFine", "optionsshaders.txt"
         else:
             return None

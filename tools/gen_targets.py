@@ -14,9 +14,9 @@ REPO = Path(__file__).resolve().parents[1]
 
 def legacy_sources(era, item, forge="legacy/forge"):
     """Minecraft 1.7.10 - 1.12.2 の世代で使うソースフォルダ。item は看板アイテムの見た目を差し替える層。"""
-    sources = {"main": ["legacy/main", f"{era}/main", f"{item}/main"], "forge": [forge], "liteloader": ["legacy/liteloader"]}
+    sources = {"main": ["legacy/main", f"{era}/main", f"{item}/main"], "forge": [forge]}
     # ローダーごとのコードを持つ層もある
-    for loader in ("forge", "liteloader"):
+    for loader in ("forge",):
         if (REPO / "adapters" / item / loader).is_dir():
             sources[loader].append(f"{item}/{loader}")
     return sources
@@ -158,21 +158,21 @@ MODERN = [
     ("26.3", "v26_3", "none", {"26.3": ("66.0.11", "26.3.0.76")}),
 ]
 
-# (Minecraft, 世代, MCP のマッピング, Forge, LiteLoader)
+# (Minecraft, 世代, MCP のマッピング, Forge)
 LEGACY = [
-    ("1.7.10", "v1_7", "12-1.7.10", "10.13.4.1614-1.7.10", "1.7.10_04"),
-    ("1.8", "v1_8_0", "18-1.8", "11.14.4.1577", "1.8"),
-    ("1.8.8", "v1_8", "20-1.8.8", "11.15.0.1655", None),
-    ("1.8.9", "v1_8", "22-1.8.9", "11.15.1.2318-1.8.9", "1.8.9-SNAPSHOT"),
-    ("1.9", "v1_9", "24-1.9", "12.16.1.1938-1.9.0", "1.9-SNAPSHOT"),
-    ("1.9.4", "v1_9", "26-1.9.4", "12.17.0.2317-1.9.4", "1.9.4-SNAPSHOT"),
-    ("1.10", "v1_10", "29-1.10.2", "12.18.0.2000-1.10.0", "1.10-SNAPSHOT"),
-    ("1.10.2", "v1_10", "29-1.10.2", "12.18.3.2511", "1.10.2-SNAPSHOT"),
-    ("1.11", "v1_11", "32-1.11", "13.19.1.2199", "1.11-SNAPSHOT"),
-    ("1.11.2", "v1_11", "32-1.11", "13.20.1.2588", "1.11.2-SNAPSHOT"),
-    ("1.12", "v1_12", "39-1.12", "14.21.1.2443", "1.12-SNAPSHOT"),
-    ("1.12.1", "v1_12", "39-1.12", "14.22.1.2485", "1.12.1-SNAPSHOT"),
-    ("1.12.2", "v1_12", "39-1.12", "14.23.5.2860", "1.12.2-SNAPSHOT"),
+    ("1.7.10", "v1_7", "12-1.7.10", "10.13.4.1614-1.7.10"),
+    ("1.8", "v1_8_0", "18-1.8", "11.14.4.1577"),
+    ("1.8.8", "v1_8", "20-1.8.8", "11.15.0.1655"),
+    ("1.8.9", "v1_8", "22-1.8.9", "11.15.1.2318-1.8.9"),
+    ("1.9", "v1_9", "24-1.9", "12.16.1.1938-1.9.0"),
+    ("1.9.4", "v1_9", "26-1.9.4", "12.17.0.2317-1.9.4"),
+    ("1.10", "v1_10", "29-1.10.2", "12.18.0.2000-1.10.0"),
+    ("1.10.2", "v1_10", "29-1.10.2", "12.18.3.2511"),
+    ("1.11", "v1_11", "32-1.11", "13.19.1.2199"),
+    ("1.11.2", "v1_11", "32-1.11", "13.20.1.2588"),
+    ("1.12", "v1_12", "39-1.12", "14.21.1.2443"),
+    ("1.12.1", "v1_12", "39-1.12", "14.22.1.2485"),
+    ("1.12.2", "v1_12", "39-1.12", "14.23.5.2860"),
 ]
 
 
@@ -182,12 +182,10 @@ def target_name(minecraft):
 
 def build():
     targets = []
-    for minecraft, era, mcp, forge, liteloader in LEGACY:
+    for minecraft, era, mcp, forge in LEGACY:
         loaders = {}
         if forge:
             loaders["forge"] = {"loader": forge, "versions": [minecraft]}
-        if liteloader:
-            loaders["liteloader"] = {"loader": liteloader}
         targets.append({
             "name": target_name(minecraft), "era": era, "minecraft": minecraft,
             "mappings": f"mcp:stable:{mcp}", "loaders": loaders,

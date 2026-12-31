@@ -125,5 +125,4 @@ jobs:
           name: MarumaSign
           path: |
             dist/build/libs/*.jar
-            dist/build/libs/*.litemod
           if-no-files-found: error

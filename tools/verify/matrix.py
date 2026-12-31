@@ -5,7 +5,7 @@
 
 使い方:
     python tools/verify/matrix.py                     # すべて
-    python tools/verify/matrix.py --only forge:1.12.2 liteloader:1.7.10
+    python tools/verify/matrix.py --only forge:1.12.2
     python tools/verify/matrix.py --skip-passed       # 前回合格したものは飛ばす
     python tools/verify/matrix.py --skip-passed --jobs 3   # 3 つのクライアントを同時に動かす
 """
@@ -75,7 +75,7 @@ def target_of(loader, minecraft):
     table = json.loads((REPO / "targets.json").read_text(encoding="utf-8"))
     for target in table["targets"]:
         spec = target["loaders"].get(loader, {})
-        if minecraft in spec.get("versions", []) or (loader == "liteloader" and spec and target["minecraft"] == minecraft):
+        if minecraft in spec.get("versions", []):
             return target["name"], loader
         # Forge 用の実装で動く、Forge 互換の NeoForge
         if loader == "neoforge" and minecraft in target["loaders"].get("forge", {}).get("neoforge_launch", {}):
@@ -114,9 +114,6 @@ def combinations(libs):
     universal = libs / f"MarumaSign-{version}.jar"
     for target in table["targets"]:
         for loader, spec in target["loaders"].items():
-            if loader == "liteloader":
-                yield loader, target["minecraft"], "", libs / f"MarumaSign-{version}-liteloader-mc{target['minecraft']}.litemod"
-                continue
             for minecraft in spec["versions"]:
                 # 起動に使うローダーのバージョン。バージョンごとの表があればそこから引く
                 launch = spec.get("launch")

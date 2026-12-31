@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 配布する jar / litemod に FFmpeg の実行ファイルが入っていないことを確かめる
+# 配布する jar に FFmpeg の実行ファイルが入っていないことを確かめる
 set -euo pipefail
 
 dir="${1:?usage: check-no-ffmpeg.sh <directory>}"
 status=0
 found=0
 
-for archive in "$dir"/*.jar "$dir"/*.litemod; do
+for archive in "$dir"/*.jar; do
   [ -e "$archive" ] || continue
   found=1
   # クラスファイル (Ffmpeg.class) は実行ファイルではないので除く。
@@ -28,7 +28,7 @@ for archive in "$dir"/*.jar "$dir"/*.litemod; do
 done
 
 if [ "$found" -eq 0 ]; then
-  echo "::error::$dir に jar も litemod もありません"
+  echo "::error::$dir に jar がありません"
   exit 1
 fi
 exit "$status"

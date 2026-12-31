@@ -12,8 +12,8 @@ import matrix
 import verify
 
 REPO = Path(__file__).resolve().parents[2]
-LOADERS = ["fabric", "forge", "neoforge", "liteloader"]
-LOADER_NAMES = {"fabric": "Fabric", "forge": "Forge", "neoforge": "NeoForge", "liteloader": "LiteLoader"}
+LOADERS = ["fabric", "forge", "neoforge"]
+LOADER_NAMES = {"fabric": "Fabric", "forge": "Forge", "neoforge": "NeoForge"}
 
 
 def version_key(version):

@@ -24,18 +24,6 @@ spec.loaders.each { loaderName, loaderSpec ->
 }
 
 repositories {
-    // LiteLoader のスナップショットは公式のリダイレクタが停止しているため、配布元を直接指定する
-    exclusiveContent {
-        forRepository {
-            maven {
-                name = 'LiteLoader snapshots'
-                url = 'https://repo.mumfrey.com/content/repositories/snapshots/'
-            }
-        }
-        filter {
-            includeVersionByRegex('com\\.mumfrey', 'liteloader', '.*-SNAPSHOT')
-        }
-    }
     mavenCentral()
 }
 
@@ -108,12 +96,6 @@ spec.loaders.each { loaderName, loaderSpec ->
                 break
             case 'fabric':
                 fabric {
-                    loader loaderSpec.loader
-                }
-                break
-            case 'liteloader':
-                side 'client'
-                liteloader {
                     loader loaderSpec.loader
                 }
                 break

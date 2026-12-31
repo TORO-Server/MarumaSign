@@ -374,164 +374,6 @@ def launcher_spec(minecraft, loader, loader_version):
     raise RuntimeError(f"Unsupported loader: {loader}")
 
 
-# ---------- LiteLoader ----------
-# ランチャーは LiteLoader を直接扱えないため、公式のバージョン情報から起動用のプロファイルを作る
-
-LITELOADER_VERSIONS_URL = "https://dl.liteloader.com/versions/versions.json"
-MAVEN_CENTRAL = "https://repo1.maven.org/maven2/"
-
-
-def file_md5(path):
-    import hashlib
-    return hashlib.md5(path.read_bytes()).hexdigest()
-
-
-def maven_path(name):
-    group, artifact, version = name.split(":")[:3]
-    return f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}.jar"
-
-
-def fetch_library(main_dir, name, repositories):
-    """ライブラリをランチャーのフォルダに置く。SNAPSHOT は最新のものを取得する。"""
-    target = main_dir / "libraries" / maven_path(name)
-    if target.is_file():
-        return
-    group, artifact, version = name.split(":")[:3]
-    errors = []
-    for repository in repositories:
-        base = f"{repository.rstrip('/')}/{group.replace('.', '/')}/{artifact}/{version}/"
-        urls = [base + f"{artifact}-{version}.jar"]
-        if version.endswith("-SNAPSHOT"):
-            try:
-                with urllib.request.urlopen(base + "maven-metadata.xml", timeout=60) as response:
-                    metadata = response.read().decode("utf-8", "replace")
-                timestamp = re.search(r"<timestamp>([^<]+)</timestamp>", metadata)
-                build = re.search(r"<buildNumber>([^<]+)</buildNumber>", metadata)
-                if timestamp and build:
-                    resolved = version.replace("SNAPSHOT", f"{timestamp.group(1)}-{build.group(1)}")
-                    urls.insert(0, base + f"{artifact}-{resolved}.jar")
-            except OSError as error:
-                errors.append(f"{base}: {error}")
-        for url in urls:
-            try:
-                download(url, target)
-                return
-            except OSError as error:
-                errors.append(f"{url}: {error}")
-    raise RuntimeError(f"Could not download {name}:\n" + "\n".join(errors))
-
-
-def patch_optifine(main_dir, minecraft, installer):
-    """OptiFine を Minecraft 本体に当てて、ライブラリとして置く。ライブラリの名前を返す。"""
-    version = installer.stem.replace("OptiFine_", "")
-    name = f"optifine:OptiFine:{version}"
-    target = main_dir / "libraries" / maven_path(name)
-    if not target.is_file():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        java = find_java(8, main_dir)
-        client = main_dir / "versions" / minecraft / f"{minecraft}.jar"
-        # OptiFine の配布ファイルに入っている、インストーラーと同じ処理
-        patched = subprocess.run([str(java), "-cp", str(installer), "optifine.Patcher",
-                                  str(client), str(installer), str(target)],
-                                 capture_output=True, text=True, timeout=600)
-        if patched.returncode != 0 or not target.is_file():
-            raise RuntimeError(f"OptiFine could not be patched: {(patched.stderr or patched.stdout)[-300:]}")
-    return name
-
-
-def install_liteloader(main_dir, minecraft, base_command, optifine=None):
-    """LiteLoader の起動用プロファイルを作り、そのバージョン ID を返す。
-
-    optifine に OptiFine の配布ファイルを指定すると、OptiFine も一緒に読み込むプロファイルにする。
-    """
-    versions = fetch_json(LITELOADER_VERSIONS_URL)["versions"]
-    if minecraft not in versions:
-        raise RuntimeError(f"LiteLoader does not support Minecraft {minecraft}")
-    entry = versions[minecraft]
-    # リリース版の配布サーバーは一部が停止しているため、スナップショットがあればそちらを使う
-    snapshot = "snapshots" in entry
-    stream = entry["snapshots"] if snapshot else entry["artefacts"]
-    build = stream["com.mumfrey:liteloader"]["latest"]
-    repository = entry["repo"]["url"].replace("http://", "https://")
-    if snapshot:
-        repository = "https://repo.mumfrey.com/content/repositories/snapshots/"
-
-    # バニラのプロファイルが必要なので、先にバニラを用意する
-    subprocess.run(base_command + ["start", "--dry", minecraft, "-u", PLAYER], capture_output=True)
-    vanilla = json.loads((main_dir / "versions" / minecraft / f"{minecraft}.json").read_text(encoding="utf-8"))
-
-    libraries = [{"name": f"com.mumfrey:liteloader:{build['version']}"}]
-    libraries += list(build.get("libraries", [])) + list(stream.get("libraries", []))
-    seen = set()
-    unique = []
-    for library in libraries:
-        if library["name"] in seen:
-            continue
-        seen.add(library["name"])
-        unique.append({"name": library["name"]})
-        if library["name"].startswith("com.mumfrey:liteloader:"):
-            target = main_dir / "libraries" / maven_path(library["name"])
-            if not target.is_file() or file_md5(target) != build["md5"]:
-                # 配布の形式がバージョンによって違うので、候補を順に試してチェックサムが合うものを使う。
-                # 実環境用 (難読化された名前) の jar は release という種別になっていることが多い
-                base = f"{repository.rstrip('/')}/com/mumfrey/liteloader/{build['version']}/"
-                names = [build["version"]]
-                if build["version"].endswith("-SNAPSHOT"):
-                    with urllib.request.urlopen(base + "maven-metadata.xml", timeout=60) as response:
-                        metadata = response.read().decode("utf-8", "replace")
-                    timestamp = re.search(r"<timestamp>([^<]+)</timestamp>", metadata).group(1)
-                    number = re.search(r"<buildNumber>([^<]+)</buildNumber>", metadata).group(1)
-                    names.insert(0, build["version"].replace("SNAPSHOT", f"{timestamp}-{number}"))
-                candidates = []
-                for name in names:
-                    candidates += [base + f"liteloader-{name}-release.jar", base + f"liteloader-{name}.jar"]
-                # 古いリリース版は Minecraft のバージョンごとのフォルダに置かれている
-                candidates.append(f"{repository.rstrip('/')}/com/mumfrey/liteloader/{minecraft}/{build['file']}")
-                downloaded = []
-                for url in candidates:
-                    try:
-                        download(url, target)
-                    except OSError:
-                        continue
-                    downloaded.append(url)
-                    if file_md5(target) == build["md5"]:
-                        break
-                else:
-                    # 公式の一覧より新しいビルドが公開されているとチェックサムは合わない。
-                    # その場合は最新の実環境用の jar を使い、そのことを記録に残す
-                    if not downloaded:
-                        raise RuntimeError(f"LiteLoader for {minecraft} could not be downloaded")
-                    download(downloaded[0], target)
-                    log(f"note: LiteLoader {minecraft} does not match the listed checksum; using {downloaded[0]}")
-        else:
-            fetch_library(main_dir, library["name"], [
-                "https://libraries.minecraft.net/", library.get("url", MAVEN_CENTRAL), MAVEN_CENTRAL,
-                "https://repo.spongepowered.org/maven/",
-            ])
-
-    version_id = f"{minecraft}-LiteLoader"
-    tweaks = " --tweakClass " + build["tweakClass"]
-    if optifine is not None:
-        # OptiFine は、他のローダーと一緒に使うための入口 (起動の引数を自分では渡さないもの) から読み込む
-        unique.append({"name": patch_optifine(main_dir, minecraft, optifine)})
-        version_id += "-OptiFine"
-        tweaks += " --tweakClass optifine.OptiFineForgeTweaker"
-    profile = {
-        "id": version_id,
-        "inheritsFrom": minecraft,
-        "type": "release",
-        "time": vanilla.get("time", ""),
-        "releaseTime": vanilla.get("releaseTime", ""),
-        "mainClass": "net.minecraft.launchwrapper.Launch",
-        "minecraftArguments": vanilla["minecraftArguments"] + tweaks,
-        "libraries": unique,
-    }
-    directory = main_dir / "versions" / version_id
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{version_id}.json").write_text(json.dumps(profile, indent=2), encoding="utf-8")
-    return version_id
-
-
 # ---------- NeoForge ----------
 # ランチャーは新しい NeoForge のインストーラーに対応していないため、公式のインストーラーを直接実行する
 
@@ -1337,9 +1179,6 @@ def run(args):
         base = ["portablemc", "--timeout", "60", "--main-dir", str(main_dir), "--work-dir", str(work_dir), "--output", "human"]
         if args.spec:
             spec = args.spec
-        elif args.loader == "liteloader":
-            spec = install_liteloader(main_dir, args.minecraft, base,
-                                      shader_setup.get("library") if shader_setup else None)
         elif args.loader == "neoforge" and not args.loader_version.startswith("1.20.1-"):
             spec = install_neoforge(main_dir, args.minecraft, args.loader_version, base)
         else:
@@ -1635,7 +1474,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--minecraft", required=True)
-    parser.add_argument("--loader", required=True, choices=["vanilla", "forge", "fabric", "neoforge", "liteloader"])
+    parser.add_argument("--loader", required=True, choices=["vanilla", "forge", "fabric", "neoforge"])
     parser.add_argument("--loader-version", default="")
     parser.add_argument("--spec", default="", help="ランチャーに渡すバージョン指定を直接指定する")
     parser.add_argument("--mod", default=None, help="mods フォルダに入れるファイル。省略すると Mod なしで起動する")
